@@ -78,3 +78,24 @@ class ObjectInvalid(PackagingError):
 class RequiredObjectMissing(PackagingError):
     code = "required_object_missing"
     http_status = 422
+
+
+class DwarfFormatError(PackagingError):
+    """A member's DWARF/ELF layout cannot be split safely."""
+
+    code = "dwarf_format_error"
+    http_status = 422
+
+
+class SupplementCorrupt(PackagingError):
+    """The internal supplement archive fails its structural/hash checks."""
+
+    code = "supplement_corrupt"
+    http_status = 422
+
+
+class SupplementMismatch(PackagingError):
+    """The release library and the supplement do not belong together."""
+
+    code = "supplement_mismatch"
+    http_status = 422

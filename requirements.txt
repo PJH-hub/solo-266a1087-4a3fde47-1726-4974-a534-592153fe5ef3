@@ -12,3 +12,5 @@ anyio==4.16.0
 click==8.5.1
 h11==0.16.0
 idna==3.21
+# Required by FastAPI for multipart/form-data uploads (the /dwarf/restore API).
+python-multipart==0.0.20

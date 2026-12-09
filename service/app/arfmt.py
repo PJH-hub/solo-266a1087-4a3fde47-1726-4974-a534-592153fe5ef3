@@ -520,3 +520,86 @@ def write_fat_archive(members: list[OutputMember]) -> bytes:
             f"internal error: writer produced {len(out)} bytes, expected {total_size}"
         )
     return bytes(out)
+
+
+# ---------------------------------------------------------------------------
+# Exact-image reassembly (used by DWARF restore)
+# ---------------------------------------------------------------------------
+
+
+def capture_special_records(archive: ArArchive) -> bytes:
+    """Snapshot the on-disk special records (``/``, ``//``, ``/SYM64/``).
+
+    Returns the concatenated header+payload (+ar padding) bytes of every
+    special record in archive order. They carry no DWARF but are required to
+    rebuild a byte-identical original archive at restore time.
+    """
+    buf = archive.raw
+    chunks: list[bytes] = []
+    for member in archive.members:
+        if not (member.is_symbol_table or member.is_longname_table
+                or member.is_sym64_table):
+            continue
+        start = member.header_offset
+        data_end = (member.data_offset or start + HEADER_SIZE) + member.size
+        padded_end = data_end + (member.size & 1)
+        chunks.append(buf[start:padded_end])
+    return b"".join(chunks)
+
+
+def capture_ordinary_headers(archive: ArArchive) -> list[bytes]:
+    """Return the raw 60-byte headers of ordinary members, in archive order."""
+    return [archive.raw[m.header_offset:m.header_offset + HEADER_SIZE]
+            for m in archive.ordinary_members()]
+
+
+def rebuild_from_headers(
+    special_records_blob: bytes,
+    ordinary_headers: list[bytes],
+    ordinary_payloads: list[bytes],
+) -> bytes:
+    """Rebuild an archive image from captured special records and member headers.
+
+    The release library gives the exact interleaving of special vs ordinary
+    records; the supplement's ``special_records_blob`` (concatenation of the
+    original special records) is split back into individual records by
+    re-parsing it. Ordinary members are replayed with their original header
+    and the supplied payload.
+    """
+    if len(ordinary_headers) != len(ordinary_payloads):
+        raise ArchiveFormat(
+            "internal error: header/payload count mismatch during archive rebuild",
+            location={"type": "writer"},
+        )
+    # Re-parse the concatenated special records to learn each record's length.
+    specials = parse_archive(AR_MAGIC_FAT + special_records_blob,
+                             source_path="<supplement-special-records>")
+    special_blobs: list[bytes] = []
+    for member in specials.members:
+        start = member.header_offset - len(AR_MAGIC_FAT)
+        data_end = (member.data_offset or member.header_offset + HEADER_SIZE) + member.size
+        special_blobs.append(special_records_blob[start:data_end + (member.size & 1)])
+
+    out = bytearray(AR_MAGIC_FAT)
+    hdr_iter = iter(ordinary_headers)
+    pay_iter = iter(ordinary_payloads)
+    # Special records of a GNU archive always precede the ordinary members;
+    # emit them first, then the original-order ordinary records.
+    for blob in special_blobs:
+        out += blob
+    for header, payload in zip(hdr_iter, pay_iter):
+        if len(header) != HEADER_SIZE:
+            raise ArchiveFormat("captured member header is not 60 bytes",
+                                location={"type": "writer"})
+        size_field = header[48:58].decode("ascii", errors="replace").strip()
+        if not size_field.isdigit() or int(size_field) != len(payload):
+            raise ArchiveFormat(
+                "captured member header size field does not match its payload",
+                location={"type": "writer", "declared_size": size_field,
+                          "payload_size": len(payload)},
+            )
+        out += header
+        out += payload
+        if len(payload) & 1:
+            out += b"\n"
+    return bytes(out)

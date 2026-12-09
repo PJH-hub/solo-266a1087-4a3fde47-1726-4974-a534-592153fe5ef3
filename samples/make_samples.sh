@@ -12,8 +12,11 @@
 #   build/lib/lib_indirect_thin.a        indirect-reference thin archive
 #   build/lib/lib_samename_thin.a        same-name/different-path thin archive
 #   build/lib/libmissing_thin.a          thin index points at deleted ghost.o
+#   build/lib/libfw_dwarf.a              normal FAT archive for the DWARF split API
+#                                        (same-name members, one member built WITHOUT -g)
 #   build/lib/bad_magic.a                bad-magic negative fixture
 #   build/lib/truncated_thin.a           truncated member-record fixture
+#   build/lib/truncated_dwarf.a          fat archive cut in the middle of a member
 #   build/lib/libbadobj_thin.a           thin member backed by non-ELF file
 #   expected/*.out                       captured outputs of the original links
 set -euo pipefail
@@ -92,8 +95,26 @@ echo "==> creating GNU thin archives (member names are build-root relative)"
 # header, but the backing object is gone.
 rm -f "$BUILD/obj/ghost/ghost.o"
 
+echo "==> creating normal FAT archives for the DWARF split/restore API"
+# One member deliberately built WITHOUT -g: it has no DWARF and must not be
+# duplicated into the supplement. Same-basename objects (d1/u.o, d2/u.o) are
+# included so split/restore proves same-name, in-order preservation.
+"$CC_BIN" -std=c11 -O0 -Wall -Wextra -c "$SRC/unused.c" -o "$BUILD/obj/extra/unused_nodbg.o"
+(
+    cd "$BUILD"
+    "$AR_BIN" rc lib/libfw_dwarf.a \
+        obj/d2/util.o \
+        obj/chain/leaf.o \
+        obj/extra/unused_nodbg.o \
+        obj/d1/util.o \
+        obj/chain/mid.o \
+        obj/fw_indirect.o \
+        obj/chain/top.o
+)
+
 echo "==> crafting byte-level negative fixtures"
 python3 "$TOOLS/make_negative_fixtures.py" --build-root "$BUILD"
+python3 "$TOOLS/make_dwarf_fixtures.py" --build-root "$BUILD"
 
 echo "==> performing the ORIGINAL links and capturing expected output"
 (
@@ -101,6 +122,8 @@ echo "==> performing the ORIGINAL links and capturing expected output"
     "$CC_BIN" main.o                lib/libfw_thin.a         -o fw_orig
     "$CC_BIN" main_indirect.o       lib/lib_indirect_thin.a  -o fw_indirect_orig
     "$CC_BIN" main_samename.o       lib/lib_samename_thin.a  -o fw_samename_orig
+    # The fat DWARF archive links the same flagship graph with the same entry.
+    "$CC_BIN" main.o                lib/libfw_dwarf.a        -o fw_dwarf_orig
     "$CC_BIN" main.o                lib/libfw_thin.a         -o fw_trace_orig \
         -Wl,--trace 2> "$EXPECTED/fw_trace.txt"
 )
@@ -108,6 +131,7 @@ echo "==> performing the ORIGINAL links and capturing expected output"
 "$BUILD/fw_orig"              > "$EXPECTED/fw.out"
 "$BUILD/fw_indirect_orig"    > "$EXPECTED/indirect.out"
 "$BUILD/fw_samename_orig"    > "$EXPECTED/samename.out"
+"$BUILD/fw_dwarf_orig"       > "$EXPECTED/fw_dwarf.out"
 
 echo "==> sample set ready"
 echo "    expected/fw.out        : $(cat "$EXPECTED/fw.out")"

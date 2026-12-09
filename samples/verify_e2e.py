@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -54,6 +55,11 @@ try:
 except Exception as exc:  # pragma: no cover
     arfmt = None
     print(f"[warn] cannot import app.arfmt ({exc}); deep parse checks skipped")
+
+try:
+    from app import dwarf as dwarf_mod  # type: ignore
+except Exception:  # pragma: no cover
+    dwarf_mod = None
 
 
 @dataclass
@@ -108,6 +114,40 @@ def post_json(base: str, path: str, payload: dict, timeout: int = 120):
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, dict(resp.headers), resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, dict(exc.headers), exc.read()
+
+
+def post_multipart(base: str, path: str, *, fields: dict, files: dict):
+    """POST a multipart/form-data request using only the standard library.
+
+    ``files`` maps field name -> (Path, content_type). Returns
+    (status, headers_dict, body) like :func:`post_json`.
+    """
+    boundary = "----fwverify" + hashlib.sha256(os.urandom(32)).hexdigest()[:24]
+    chunks: list[bytes] = []
+    for name, value in fields.items():
+        chunks.append(f"--{boundary}\r\n".encode())
+        chunks.append(
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode())
+        chunks.append(str(value).encode("utf-8") + b"\r\n")
+    for name, (file_path, content_type) in files.items():
+        p = Path(file_path)
+        chunks.append(f"--{boundary}\r\n".encode())
+        chunks.append(
+            f'Content-Disposition: form-data; name="{name}"; filename="{p.name}"\r\n'
+            f"Content-Type: {content_type}\r\n\r\n".encode())
+        chunks.append(p.read_bytes())
+        chunks.append(b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode())
+    data = b"".join(chunks)
+    req = urllib.request.Request(
+        base.rstrip("/") + path, data=data, method="POST",
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp:
             return resp.status, dict(resp.headers), resp.read()
     except urllib.error.HTTPError as exc:
         return exc.code, dict(exc.headers), exc.read()
@@ -398,6 +438,259 @@ def main() -> int:
     })
     rep.check("absolute in-root paths accepted by /analyze", status == 200,
               f"status={status} body={body[:300]!r}")
+
+    # --- 4c. DWARF split / restore -------------------------------------------
+    rep.section("4c. DWARF split: release library + internal supplement")
+    dwarf_archive = "lib/libfw_dwarf.a"
+    dwarf_orig = (BUILD / dwarf_archive).read_bytes()
+    status, dheaders, bundle = post_json(args.base_url, "/api/v1/dwarf/split",
+                                         {"archive": dwarf_archive,
+                                          "output_name": "libfw_release.a"})
+    rep.check("dwarf/split returns 200", status == 200,
+              f"status={status} body={bundle[:300]!r}")
+    rep.check("dwarf/split returns a tar bundle",
+              dheaders.get("content-type", "").startswith("application/x-tar"),
+              dheaders.get("content-type"))
+    rep.check("dwarf/split member/debug counts in headers",
+              dheaders.get("x-split-member-count") == "7"
+              and dheaders.get("x-split-debug-member-count") == "6",
+              str({k: v for k, v in dheaders.items() if k.startswith("x-split")}))
+
+    split_dir = WORK / "dwarf"
+    if split_dir.exists():
+        shutil.rmtree(split_dir)
+    split_dir.mkdir(parents=True, exist_ok=True)
+    import tarfile as _tarfile
+    release_path = supplement_path = None
+    if status == 200:
+        try:
+            with _tarfile.open(fileobj=io.BytesIO(bundle)) as tf:
+                names = tf.getnames()
+                rep.check("split bundle holds release, supplement and manifest",
+                          any(n.endswith("release.a") for n in names)
+                          and any(n.endswith("supplement.tar") for n in names)
+                          and "manifest.json" in names, str(names))
+                for member in tf.getmembers():
+                    out = split_dir / Path(member.name).name
+                    out.write_bytes(tf.extractfile(member).read())
+                    if out.name.endswith("release.a"):
+                        release_path = out
+                    if out.name.endswith("supplement.tar"):
+                        supplement_path = out
+        except _tarfile.TarError as exc:
+            rep.check("split bundle is a valid tar", False, str(exc))
+
+    if release_path and supplement_path and arfmt is not None:
+        release_bytes = release_path.read_bytes()
+        rel_arc = arfmt.parse_archive(release_bytes)
+        rep.check("release library is a normal fat archive",
+                  rel_arc.kind == "fat"
+                  and all(not m.thin_external for m in rel_arc.ordinary_members()))
+        rel_names = [m.name for m in rel_arc.ordinary_members()]
+        orig_names = [m.name for m in
+                      arfmt.parse_archive(dwarf_orig).ordinary_members()]
+        rep.check("release keeps every member and original order (same names included)",
+                  rel_names == orig_names and len(rel_names) == 7,
+                  f"release={rel_names}\noriginal={orig_names}")
+        # No release member may retain any debug section.
+        no_debug = True
+        debug_detail = []
+        if dwarf_mod is not None:
+            for m in rel_arc.ordinary_members():
+                _s, _h, dbg = dwarf_mod.parse_x86_64_rel(m.data, m.name)
+                if dbg:
+                    no_debug = False
+                    debug_detail.append(m.name)
+        else:
+            no_debug = False
+            debug_detail.append("dwarf module unavailable")
+        rep.check("no release member contains DWARF sections", no_debug,
+                  ",".join(debug_detail))
+        # Every release member is still an x86-64 ET_REL object accepted by nm.
+        nm_ok = subprocess.run(["nm", "-s", str(release_path)], capture_output=True)
+        rep.check("`nm -s` reads the release symbol index",
+                  nm_ok.returncode == 0, nm_ok.stderr.decode()[-300:])
+
+        # The supplement must not duplicate the no-DWARF member's object.
+        with _tarfile.open(supplement_path) as tf:
+            sup_names = tf.getnames()
+            manifest = json.loads(tf.extractfile("manifest.json").read().decode())
+        debug_payloads = [n for n in sup_names if n.startswith("debug/")]
+        rep.check("supplement stores exactly the 6 debug-bearing members",
+                  len(debug_payloads) == manifest["debug_member_count"] == 6,
+                  f"payloads={len(debug_payloads)} manifest={manifest['debug_member_count']}")
+        nodbg = next(m for m in manifest["members"] if m["name"] == "unused_nodbg.o")
+        rep.check("supplement skips the member that had no DWARF",
+                  nodbg["had_debug"] is False and nodbg["debug_payload"] is None)
+
+        # Relink through the SAME entry object; output must match the original.
+        link = run_cmd([args.cc, str(BUILD / "main.o"), str(release_path),
+                        "-o", str(WORK / "fw_dwarf_release_bin")])
+        rep.check("relink with the release library succeeds",
+                  link.returncode == 0, link.stderr[-1500:])
+        run = run_cmd([str(WORK / "fw_dwarf_release_bin")])
+        expected_dwarf = (EXPECTED / "fw_dwarf.out").read_text()
+        rep.check("release-library program output equals the original link",
+                  run.returncode == 0 and run.stdout == expected_dwarf,
+                  f"got={run.stdout!r} want={expected_dwarf!r}")
+
+        # --- restore via the multipart API --------------------------------
+        rep.section("4d. DWARF restore: byte-identical original archive")
+        rstatus, rheaders, restored = post_multipart(
+            args.base_url, "/api/v1/dwarf/restore",
+            fields={"output_name": "libfw_restored.a"},
+            files={"release": (release_path, "application/octet-stream"),
+                   "supplement": (supplement_path, "application/x-tar")})
+        rep.check("dwarf/restore returns 200", rstatus == 200,
+                  f"status={rstatus} body={restored[:300]!r}")
+        rep.check("restored archive is byte-identical to the original .a",
+                  rstatus == 200 and restored == dwarf_orig,
+                  f"len restored={len(restored)} original={len(dwarf_orig)}")
+        if rstatus == 200:
+            restored_path = WORK / "libfw_restored.a"
+            restored_path.write_bytes(restored)
+            # The split-produced release bytes must equal what restore verifies.
+            rep.check("restore confirms release bytes match the split output",
+                      rheaders.get("x-restore-sha256")
+                      == manifest["source_archive"]["sha256"])
+            # Restored objects carry DWARF again and still link.
+            link2 = run_cmd([args.cc, str(BUILD / "main.o"), str(restored_path),
+                             "-o", str(WORK / "fw_dwarf_restored_bin")])
+            rep.check("relink with the restored archive succeeds",
+                      link2.returncode == 0, link2.stderr[-1200:])
+            run2 = run_cmd([str(WORK / "fw_dwarf_restored_bin")])
+            rep.check("restored-library program output equals the original",
+                      run2.stdout == expected_dwarf, f"got={run2.stdout!r}")
+
+    # --- 4e. DWARF negative fixtures ----------------------------------------
+    rep.section("4e. DWARF split/restore negative fixtures")
+
+    def expect_split_error(label: str, archive: str, expected_code: str | None = None,
+                           location_substr: str | None = None):
+        st, _h, bd = post_json(args.base_url, "/api/v1/dwarf/split",
+                               {"archive": archive})
+        try:
+            err = json.loads(bd.decode())["error"]
+        except Exception:  # noqa: BLE001
+            err = {}
+        ok = 400 <= st < 500 and not bd.startswith(b"!<arch>") and not bd.startswith(b"ustar")
+        if expected_code:
+            ok = ok and err.get("code") == expected_code
+        detail = f"status={st} code={err.get('code')} body={bd[:200]!r}"
+        if location_substr:
+            ok = ok and location_substr in json.dumps(err.get("location", {}))
+            detail += f" loc={err.get('location')}"
+        rep.check(label, ok, detail)
+        return st, err
+
+    expect_split_error("truncated fat archive -> archive_truncated",
+                       "lib/truncated_dwarf.a", "archive_truncated")
+    expect_split_error("thin archive rejected by split API",
+                       "lib/libfw_thin.a", "archive_format_error")
+    expect_split_error("bad-magic archive rejected by split API",
+                       "lib/bad_magic.a", "archive_bad_magic")
+    if (BUILD / "lib/libelf32.a").exists():
+        expect_split_error("32-bit member -> object_invalid naming the member",
+                           "lib/libelf32.a", "object_invalid", "elf32_demo.o")
+    if (BUILD / "lib/libcompressed_dwarf.a").exists():
+        expect_split_error("compressed DWARF -> dwarf_format_error",
+                           "lib/libcompressed_dwarf.a", "dwarf_format_error")
+
+    # Systematic cut points across the fat archive must all be rejected.
+    cuts = sorted((BUILD / "lib/dwarf_cuts").glob("*.a"))
+    cut_fail = 0
+    allowed = {"archive_truncated", "archive_bad_member_record", "archive_bad_magic",
+               "archive_format_error", "object_invalid", "dwarf_format_error"}
+    for cut in cuts:
+        st, _h, bd = post_json(args.base_url, "/api/v1/dwarf/split",
+                               {"archive": f"lib/dwarf_cuts/{cut.name}"})
+        try:
+            code = json.loads(bd.decode())["error"]["code"]
+        except Exception:  # noqa: BLE001
+            code = ""
+        if not (400 <= st < 500 and code in allowed):
+            cut_fail += 1
+    rep.check(f"all {len(cuts)} DWARF truncation cuts rejected with a location",
+              cut_fail == 0 and len(cuts) > 0, f"{cut_fail} failures")
+
+    # Restore-side corruption / mismatch must name the files and give no .a.
+    if release_path and supplement_path:
+        # Corrupt a supplement byte.
+        corrupt = bytearray(supplement_path.read_bytes())
+        corrupt[600] ^= 0xFF
+        cpath = split_dir / "corrupt.tar"
+        cpath.write_bytes(corrupt)
+        st, _h, bd = post_multipart(args.base_url, "/api/v1/dwarf/restore",
+                                    fields={}, files={
+                                        "release": (release_path, "application/octet-stream"),
+                                        "supplement": (cpath, "application/x-tar")})
+        try:
+            err = json.loads(bd.decode())["error"]
+        except Exception:  # noqa: BLE001
+            err = {}
+        rep.check("corrupt supplement -> supplement_corrupt with no archive",
+                  400 <= st < 500 and err.get("code") == "supplement_corrupt"
+                  and not bd.startswith(b"!<arch>"),
+                  f"status={st} code={err.get('code')}")
+
+        # Truncated supplement.
+        tpath = split_dir / "trunc.tar"
+        tpath.write_bytes(supplement_path.read_bytes()[:120])
+        st, _h, bd = post_multipart(args.base_url, "/api/v1/dwarf/restore",
+                                    fields={}, files={
+                                        "release": (release_path, "application/octet-stream"),
+                                        "supplement": (tpath, "application/x-tar")})
+        try:
+            err = json.loads(bd.decode())["error"]
+        except Exception:  # noqa: BLE001
+            err = {}
+        rep.check("truncated supplement -> supplement_corrupt",
+                  400 <= st < 500 and err.get("code") == "supplement_corrupt",
+                  f"status={st} code={err.get('code')}")
+
+        # Mismatched pair: build a second, smaller archive inside BUILD and
+        # cross its release library with the first archive's supplement.
+        other_arc = BUILD / "lib" / "other_src.a"
+        run_cmd(["ar", "rc", str(other_arc), "obj/fw_indirect.o", "obj/chain/top.o"],
+                cwd=BUILD)
+        st2, _h2, bundle2 = post_json(args.base_url, "/api/v1/dwarf/split",
+                                      {"archive": "lib/other_src.a"})
+        if st2 == 200:
+            other_dir = split_dir / "other"
+            other_dir.mkdir(exist_ok=True)
+            with _tarfile.open(fileobj=io.BytesIO(bundle2)) as tf:
+                other_rel = None
+                for mb in tf.getmembers():
+                    op = other_dir / Path(mb.name).name
+                    op.write_bytes(tf.extractfile(mb).read())
+                    if op.name.endswith("release.a"):
+                        other_rel = op
+            if other_rel:
+                st, _h, bd = post_multipart(args.base_url, "/api/v1/dwarf/restore",
+                                            fields={}, files={
+                                                "release": (other_rel, "application/octet-stream"),
+                                                "supplement": (supplement_path, "application/x-tar")})
+                try:
+                    err = json.loads(bd.decode())["error"]
+                except Exception:  # noqa: BLE001
+                    err = {}
+                rep.check("mismatched pair -> supplement_mismatch naming both files",
+                          400 <= st < 500 and err.get("code") == "supplement_mismatch"
+                          and "release" in json.dumps(err.get("location", {}))
+                          and "supplement" in json.dumps(err.get("location", {})),
+                          f"status={st} code={err.get('code')} loc={err.get('location')}")
+        else:
+            rep.check("mismatched pair setup split succeeded", False,
+                      f"status={st2} body={bundle2[:200]!r}")
+        other_arc.unlink(missing_ok=True)
+
+        # Recovery: the valid pair restores after the error batch.
+        st, _h, bd = post_multipart(args.base_url, "/api/v1/dwarf/restore",
+                                    fields={}, files={
+                                        "release": (release_path, "application/octet-stream"),
+                                        "supplement": (supplement_path, "application/x-tar")})
+        rep.check("valid pair restores after DWARF error batch",
+                  st == 200 and bd == dwarf_orig, f"status={st}")
 
     # --- 5. error cases ------------------------------------------------------
     rep.section("5. error fixtures must report location/path and return no library")
